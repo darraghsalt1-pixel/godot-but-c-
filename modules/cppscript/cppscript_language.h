@@ -32,16 +32,26 @@
 
 #include "core/object/script_language.h"
 
+class CppScript;
+
 class CppScriptLanguage : public ScriptLanguage {
 	GDCLASS(CppScriptLanguage, ScriptLanguage);
 
 	static CppScriptLanguage *singleton;
+
+	// Track all loaded CppScript resources for reload_all_scripts.
+	HashSet<CppScript *> loaded_scripts;
+	mutable Mutex scripts_mutex;
 
 protected:
 	static void _bind_methods();
 
 public:
 	static CppScriptLanguage *get_singleton() { return singleton; }
+
+	// Script tracking for hot-reload.
+	void register_script(CppScript *p_script);
+	void unregister_script(CppScript *p_script);
 
 	// --- ScriptLanguage interface ---
 

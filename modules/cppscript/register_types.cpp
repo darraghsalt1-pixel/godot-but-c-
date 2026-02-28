@@ -32,6 +32,7 @@
 
 #include "cppscript.h"
 #include "cppscript_compiler.h"
+#include "cppscript_crash_guard.h"
 #include "cppscript_language.h"
 
 #include "core/io/resource_loader.h"
@@ -61,7 +62,10 @@ void initialize_cppscript_module(ModuleInitializationLevel p_level) {
 		resource_saver_cpp.instantiate();
 		ResourceSaver::add_resource_format_saver(resource_saver_cpp);
 
-		print_verbose("CppScript: Module initialized.");
+		// Install MSE crash guard signal handlers.
+		CppScriptCrashGuard::install_signal_handlers();
+
+		print_verbose("CppScript: Module initialized with Managed Safe Execution.");
 	}
 }
 
@@ -85,6 +89,9 @@ void uninitialize_cppscript_module(ModuleInitializationLevel p_level) {
 
 		ResourceSaver::remove_resource_format_saver(resource_saver_cpp);
 		resource_saver_cpp.unref();
+
+		// Uninstall MSE crash guard signal handlers.
+		CppScriptCrashGuard::uninstall_signal_handlers();
 
 		print_verbose("CppScript: Module finalized.");
 	}

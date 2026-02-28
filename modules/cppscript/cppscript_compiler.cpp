@@ -43,6 +43,53 @@ CppScriptCompiler *CppScriptCompiler::get_singleton() {
 	return singleton;
 }
 
+uint32_t CppScriptCompiler::_hash_source(const String &p_source) {
+	// CRC32 hash for source cache validation.
+	CharString cs = p_source.utf8();
+	uint32_t hash = 0xFFFFFFFF;
+	const char *data = cs.get_data();
+	int len = cs.length();
+	for (int i = 0; i < len; i++) {
+		hash ^= (uint8_t)data[i];
+		for (int j = 0; j < 8; j++) {
+			hash = (hash >> 1) ^ (0xEDB88320 & -(hash & 1));
+		}
+	}
+	return ~hash;
+}
+
+String CppScriptCompiler::_clean_script_name(const String &p_source_path) {
+	String safe_name = p_source_path.get_file().get_basename();
+	String clean_name;
+	for (int i = 0; i < safe_name.length(); i++) {
+		char32_t c = safe_name[i];
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			clean_name += String::chr(c);
+		}
+	}
+	if (clean_name.is_empty()) {
+		clean_name = "script";
+	}
+	return clean_name;
+}
+
+uint32_t CppScriptCompiler::_read_cached_hash(const String &p_clean_name) const {
+	String hash_path = cache_dir.path_join(p_clean_name + ".hash");
+	Ref<FileAccess> fa = FileAccess::open(hash_path, FileAccess::READ);
+	if (fa.is_null()) {
+		return 0;
+	}
+	return fa->get_32();
+}
+
+void CppScriptCompiler::_write_cached_hash(const String &p_clean_name, uint32_t p_hash) const {
+	String hash_path = cache_dir.path_join(p_clean_name + ".hash");
+	Ref<FileAccess> fa = FileAccess::open(hash_path, FileAccess::WRITE);
+	if (fa.is_valid()) {
+		fa->store_32(p_hash);
+	}
+}
+
 void CppScriptCompiler::_find_compiler() {
 	// Try g++ first, then clang++.
 	List<String> compilers;
@@ -118,6 +165,8 @@ void CppScriptCompiler::initialize() {
 }
 
 void CppScriptCompiler::finalize() {
+	MutexLock lock(libraries_mutex);
+
 	// Unload all libraries.
 	for (KeyValue<String, LoadedLibrary> &kv : loaded_libraries) {
 		if (kv.value.handle) {
@@ -126,6 +175,8 @@ void CppScriptCompiler::finalize() {
 		}
 	}
 	loaded_libraries.clear();
+	source_hashes.clear();
+	library_versions.clear();
 	singleton = nullptr;
 }
 
@@ -141,20 +192,38 @@ CppScriptCompiler::CompileResult CppScriptCompiler::compile(const String &p_sour
 	// Ensure API headers are available.
 	_write_api_headers();
 
-	// Determine output path.
-	String safe_name = p_source_path.get_file().get_basename();
-	String clean_name;
-	for (int i = 0; i < safe_name.length(); i++) {
-		char32_t c = safe_name[i];
-		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			clean_name += String::chr(c);
+	String clean_name = _clean_script_name(p_source_path);
+
+	// --- Source hash caching: skip recompilation if source unchanged ---
+	uint32_t current_hash = _hash_source(p_source_code);
+	uint32_t cached_hash = _read_cached_hash(clean_name);
+
+	// Get or create a version number for this script.
+	uint32_t version = 0;
+	{
+		MutexLock lock(libraries_mutex);
+		if (library_versions.has(p_source_path)) {
+			version = library_versions[p_source_path];
 		}
 	}
-	if (clean_name.is_empty()) {
-		clean_name = "script";
+
+	// Use versioned .so names to avoid dlopen caching stale libraries.
+	// This is critical for hot-reload: Linux's dlopen may return the same
+	// handle if the same path is opened again, even after the file changes.
+	String so_path = cache_dir.path_join(clean_name + "_v" + itos(version) + ".so");
+
+	// Check if we can skip compilation.
+	if (current_hash == cached_hash && cached_hash != 0 && FileAccess::exists(so_path)) {
+		result.success = true;
+		result.so_path = so_path;
+		result.was_cached = true;
+		print_verbose("CppScript: Source unchanged, using cached " + so_path);
+		return result;
 	}
 
-	String so_path = cache_dir.path_join(clean_name + ".so");
+	// Source changed - bump version for a fresh .so path.
+	version++;
+	so_path = cache_dir.path_join(clean_name + "_v" + itos(version) + ".so");
 
 	// Resolve source file path.
 	String source_file = p_source_path;
@@ -192,6 +261,8 @@ CppScriptCompiler::CompileResult CppScriptCompiler::compile(const String &p_sour
 	args.push_back("-fPIC");
 	args.push_back("-O2");
 	args.push_back("-std=c++17");
+	args.push_back("-fno-strict-aliasing"); // Safety: prevent aliasing-related UB.
+	args.push_back("-fno-omit-frame-pointer"); // Better crash diagnostics.
 	args.push_back("-I" + abs_include_dir);
 	args.push_back("-o");
 	args.push_back(abs_so_path);
@@ -215,8 +286,17 @@ CppScriptCompiler::CompileResult CppScriptCompiler::compile(const String &p_sour
 		return result;
 	}
 
+	// Update cached hash and version.
+	_write_cached_hash(clean_name, current_hash);
+	{
+		MutexLock lock(libraries_mutex);
+		source_hashes[p_source_path] = current_hash;
+		library_versions[p_source_path] = version;
+	}
+
 	result.success = true;
 	result.so_path = abs_so_path;
+	result.was_cached = false;
 
 	print_verbose("CppScript: Successfully compiled " + p_source_path + " -> " + abs_so_path);
 
@@ -224,18 +304,39 @@ CppScriptCompiler::CompileResult CppScriptCompiler::compile(const String &p_sour
 }
 
 bool CppScriptCompiler::load_library(const String &p_script_path, const String &p_so_path, LoadedLibrary &r_lib) {
-	// Unload existing if reloading.
-	unload_library(p_script_path);
+	MutexLock lock(libraries_mutex);
+
+	// Save old handle for deferred close (hot-reload safety).
+	void *old_handle = nullptr;
+	if (loaded_libraries.has(p_script_path)) {
+		LoadedLibrary &existing = loaded_libraries[p_script_path];
+		if (existing.handle) {
+			old_handle = existing.handle;
+			existing.handle = nullptr;
+		}
+		loaded_libraries.erase(p_script_path);
+	}
 
 	String abs_so = p_so_path;
 	if (abs_so.begins_with("res://")) {
 		abs_so = ProjectSettings::get_singleton()->globalize_path(abs_so);
 	}
 
-	void *handle = dlopen(abs_so.utf8().get_data(), RTLD_NOW);
+	void *handle = dlopen(abs_so.utf8().get_data(), RTLD_NOW | RTLD_LOCAL);
 	if (!handle) {
 		ERR_PRINT("CppScript: Failed to load " + abs_so + ": " + String(dlerror()));
+		// Restore old handle if load failed.
+		if (old_handle) {
+			LoadedLibrary fallback;
+			fallback.handle = old_handle;
+			loaded_libraries[p_script_path] = fallback;
+		}
 		return false;
+	}
+
+	// Now safe to close old handle.
+	if (old_handle) {
+		dlclose(old_handle);
 	}
 
 	r_lib.handle = handle;
@@ -257,12 +358,19 @@ bool CppScriptCompiler::load_library(const String &p_script_path, const String &
 		return false;
 	}
 
+	// Get library version.
+	uint32_t version = 0;
+	if (library_versions.has(p_script_path)) {
+		version = library_versions[p_script_path];
+	}
+	r_lib.version = version;
+
 	std::memset(&r_lib.info, 0, sizeof(r_lib.info));
 	r_lib.callbacks.register_func(&r_lib.info);
 
 	loaded_libraries[p_script_path] = r_lib;
 
-	print_verbose("CppScript: Loaded library for " + p_script_path +
+	print_verbose("CppScript: Loaded library v" + itos(version) + " for " + p_script_path +
 			" (class: " + String(r_lib.info.class_name) +
 			", base: " + String(r_lib.info.base_class) + ")");
 
@@ -270,6 +378,8 @@ bool CppScriptCompiler::load_library(const String &p_script_path, const String &
 }
 
 void CppScriptCompiler::unload_library(const String &p_script_path) {
+	MutexLock lock(libraries_mutex);
+
 	if (!loaded_libraries.has(p_script_path)) {
 		return;
 	}
@@ -287,4 +397,12 @@ CppScriptCompiler::LoadedLibrary *CppScriptCompiler::get_loaded_library(const St
 		return nullptr;
 	}
 	return &loaded_libraries[p_script_path];
+}
+
+uint32_t CppScriptCompiler::get_library_version(const String &p_script_path) const {
+	MutexLock lock(libraries_mutex);
+	if (library_versions.has(p_script_path)) {
+		return library_versions[p_script_path];
+	}
+	return 0;
 }

@@ -48,6 +48,16 @@ CppScriptLanguage::~CppScriptLanguage() {
 void CppScriptLanguage::_bind_methods() {
 }
 
+void CppScriptLanguage::register_script(CppScript *p_script) {
+	MutexLock lock(scripts_mutex);
+	loaded_scripts.insert(p_script);
+}
+
+void CppScriptLanguage::unregister_script(CppScript *p_script) {
+	MutexLock lock(scripts_mutex);
+	loaded_scripts.erase(p_script);
+}
+
 String CppScriptLanguage::get_name() const {
 	return "CppScript";
 }
@@ -464,7 +474,12 @@ String CppScriptLanguage::debug_parse_stack_level_expression(int p_level,
 // --- Reload ---
 
 void CppScriptLanguage::reload_all_scripts() {
-	// TODO: Iterate all loaded CppScript resources and reload them.
+	MutexLock lock(scripts_mutex);
+	for (CppScript *script : loaded_scripts) {
+		if (script) {
+			script->hot_reload();
+		}
+	}
 }
 
 void CppScriptLanguage::reload_scripts(const Array &p_scripts, bool p_soft_reload) {

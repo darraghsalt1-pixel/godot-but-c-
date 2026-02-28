@@ -45,11 +45,18 @@ class CppScriptInstance : public ScriptInstance {
 	// Local storage for script properties (maps property name -> Variant).
 	HashMap<StringName, Variant> property_values;
 
+	// If true, this instance has been disabled due to a crash in user code.
+	// All further calls into native code will be silently skipped.
+	bool crashed = false;
+
 	// Engine API function table - passed to the script's create function.
 	static CppEngineAPI engine_api;
 	static bool engine_api_initialized;
 
 	static void _init_engine_api();
+
+	// Mark this instance as crashed and disable further native calls.
+	void _mark_crashed(const char *context, int signal_num);
 
 public:
 	// Variant <-> CppVariant conversion helpers.
@@ -83,6 +90,11 @@ public:
 
 	void create_native_instance();
 	void destroy_native_instance();
+
+	// Hot-reload: recreate native instance with current library.
+	void recreate_native_instance();
+
+	bool is_crashed() const { return crashed; }
 
 	CppScriptInstance(Object *p_owner, Ref<CppScript> p_script);
 	~CppScriptInstance();

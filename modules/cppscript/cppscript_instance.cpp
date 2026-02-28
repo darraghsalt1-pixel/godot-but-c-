@@ -30,10 +30,12 @@
 
 #include "cppscript_instance.h"
 
+#include "cppscript_crash_guard.h"
 #include "cppscript_language.h"
 
 #include "core/input/input.h"
 #include "core/math/random_number_generator.h"
+#include "core/object/object.h"
 #include "core/os/os.h"
 #include "core/variant/variant.h"
 #include "scene/2d/node_2d.h"
@@ -43,6 +45,9 @@
 #include "scene/resources/packed_scene.h"
 
 #include <cstring>
+
+// Maximum arg count we'll accept from user scripts to prevent stack overflow.
+static constexpr int CPPSCRIPT_MAX_CALL_ARGS = 64;
 
 CppEngineAPI CppScriptInstance::engine_api;
 bool CppScriptInstance::engine_api_initialized = false;
@@ -162,34 +167,59 @@ Variant CppScriptInstance::cpp_to_variant(const CppVariant &p_cpp) {
 		}
 		case CPP_TYPE_NODE_PATH:
 			return Variant(NodePath(String::utf8(p_cpp.data.node_path_val)));
-		case CPP_TYPE_OBJECT:
-			return Variant((Object *)p_cpp.data.object_val);
+		case CPP_TYPE_OBJECT: {
+			// Validate object pointer via ObjectDB before returning.
+			Object *obj = (Object *)p_cpp.data.object_val;
+			if (obj && ObjectDB::get_instance(obj->get_instance_id())) {
+				return Variant(obj);
+			}
+			return Variant();
+		}
 		default:
 			return Variant();
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Engine API implementation – these are the callbacks that user scripts invoke
+// Object pointer validation helper
+// ---------------------------------------------------------------------------
+
+static inline bool _validate_object_ptr(void *p_ptr) {
+	if (!p_ptr) {
+		return false;
+	}
+	Object *obj = (Object *)p_ptr;
+	return ObjectDB::get_instance(obj->get_instance_id()) != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Engine API implementation - callbacks that user scripts invoke.
+// All functions validate their inputs to prevent crashes from bad script code.
 // ---------------------------------------------------------------------------
 
 static void _api_print(const char *message) {
+	if (!message) {
+		return;
+	}
 	print_line(String::utf8(message));
 }
 
 static void _api_print_error(const char *message, const char *file, int line) {
-	_err_print_error("", file ? file : "", line, String::utf8(message));
+	_err_print_error("", file ? file : "", line, String::utf8(message ? message : ""));
 }
 
 static void _api_print_warning(const char *message, const char *file, int line) {
+	if (!message) {
+		return;
+	}
 	WARN_PRINT(String::utf8(message));
 }
 
 static int _api_object_set(void *owner, const char *property, const CppVariant *value) {
-	Object *obj = (Object *)owner;
-	if (!obj || !property || !value) {
+	if (!_validate_object_ptr(owner) || !property || !value) {
 		return 0;
 	}
+	Object *obj = (Object *)owner;
 	Variant v = CppScriptInstance::cpp_to_variant(*value);
 	bool valid = false;
 	obj->set(StringName(String::utf8(property)), v, &valid);
@@ -197,10 +227,10 @@ static int _api_object_set(void *owner, const char *property, const CppVariant *
 }
 
 static int _api_object_get(void *owner, const char *property, CppVariant *out) {
-	Object *obj = (Object *)owner;
-	if (!obj || !property || !out) {
+	if (!_validate_object_ptr(owner) || !property || !out) {
 		return 0;
 	}
+	Object *obj = (Object *)owner;
 	bool valid = false;
 	Variant v = obj->get(StringName(String::utf8(property)), &valid);
 	if (valid) {
@@ -212,25 +242,38 @@ static int _api_object_get(void *owner, const char *property, CppVariant *out) {
 
 static int _api_object_call(void *owner, const char *method,
 		const CppVariant *args, int arg_count, CppVariant *ret) {
-	Object *obj = (Object *)owner;
-	if (!obj || !method) {
+	if (!_validate_object_ptr(owner) || !method) {
 		return -1;
 	}
 
+	// Clamp arg_count to prevent stack overflow from malicious/buggy scripts.
+	if (arg_count < 0) {
+		arg_count = 0;
+	}
+	if (arg_count > CPPSCRIPT_MAX_CALL_ARGS) {
+		ERR_PRINT("CppScript: object_call arg_count exceeds maximum (" + itos(CPPSCRIPT_MAX_CALL_ARGS) + ")");
+		return -1;
+	}
+
+	Object *obj = (Object *)owner;
+
 	Vector<Variant> vargs;
 	vargs.resize(arg_count);
-	const Variant **argptrs = nullptr;
 
+	const Variant **argptrs = nullptr;
+	Vector<const Variant *> argptrs_storage;
 	if (arg_count > 0) {
-		argptrs = (const Variant **)alloca(sizeof(const Variant *) * arg_count);
+		argptrs_storage.resize(arg_count);
 		for (int i = 0; i < arg_count; i++) {
 			vargs.write[i] = CppScriptInstance::cpp_to_variant(args[i]);
-			argptrs[i] = &vargs[i];
+			argptrs_storage.write[i] = &vargs[i];
 		}
+		argptrs = argptrs_storage.ptrw();
 	}
 
 	Callable::CallError ce;
-	Variant result = obj->callp(StringName(String::utf8(method)), argptrs, arg_count, ce);
+	Variant result = obj->callp(StringName(String::utf8(method)),
+			argptrs, arg_count, ce);
 
 	if (ret) {
 		CppScriptInstance::variant_to_cpp(result, *ret);
@@ -240,24 +283,36 @@ static int _api_object_call(void *owner, const char *method,
 }
 
 static void *_api_get_node(void *owner, const char *path) {
+	if (!_validate_object_ptr(owner) || !path) {
+		return nullptr;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
-	if (!node || !path) {
+	if (!node) {
 		return nullptr;
 	}
 	return (void *)node->get_node_or_null(NodePath(String::utf8(path)));
 }
 
 static void *_api_get_parent(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return nullptr;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
 	return node ? (void *)node->get_parent() : nullptr;
 }
 
 static int _api_get_child_count(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return 0;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
 	return node ? node->get_child_count() : 0;
 }
 
 static void *_api_get_child(void *owner, int index) {
+	if (!_validate_object_ptr(owner)) {
+		return nullptr;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
 	if (!node || index < 0 || index >= node->get_child_count()) {
 		return nullptr;
@@ -266,26 +321,41 @@ static void *_api_get_child(void *owner, int index) {
 }
 
 static int _api_is_action_pressed(const char *action) {
+	if (!action) {
+		return 0;
+	}
 	Input *input = Input::get_singleton();
 	return (input && input->is_action_pressed(StringName(String::utf8(action)))) ? 1 : 0;
 }
 
 static int _api_is_action_just_pressed(const char *action) {
+	if (!action) {
+		return 0;
+	}
 	Input *input = Input::get_singleton();
 	return (input && input->is_action_just_pressed(StringName(String::utf8(action)))) ? 1 : 0;
 }
 
 static int _api_is_action_just_released(const char *action) {
+	if (!action) {
+		return 0;
+	}
 	Input *input = Input::get_singleton();
 	return (input && input->is_action_just_released(StringName(String::utf8(action)))) ? 1 : 0;
 }
 
 static double _api_get_action_strength(const char *action) {
+	if (!action) {
+		return 0.0;
+	}
 	Input *input = Input::get_singleton();
 	return input ? input->get_action_strength(StringName(String::utf8(action))) : 0.0;
 }
 
 static double _api_get_axis(const char *negative_action, const char *positive_action) {
+	if (!negative_action || !positive_action) {
+		return 0.0;
+	}
 	Input *input = Input::get_singleton();
 	return input ? input->get_axis(StringName(String::utf8(negative_action)),
 						  StringName(String::utf8(positive_action)))
@@ -293,6 +363,9 @@ static double _api_get_axis(const char *negative_action, const char *positive_ac
 }
 
 static void _api_queue_free(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
 	if (node) {
 		node->queue_free();
@@ -300,6 +373,9 @@ static void _api_queue_free(void *owner) {
 }
 
 static double _api_get_process_delta_time(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return 0.0;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
 	if (node) {
 		return node->get_process_delta_time();
@@ -308,6 +384,9 @@ static double _api_get_process_delta_time(void *owner) {
 }
 
 static double _api_get_physics_process_delta_time(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return 0.0;
+	}
 	Node *node = Object::cast_to<Node>((Object *)owner);
 	if (node) {
 		return node->get_physics_process_delta_time();
@@ -316,6 +395,9 @@ static double _api_get_physics_process_delta_time(void *owner) {
 }
 
 static CppVec2 _api_get_position_2d(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return { 0, 0 };
+	}
 	Node2D *node = Object::cast_to<Node2D>((Object *)owner);
 	if (node) {
 		Vector2 p = node->get_position();
@@ -325,6 +407,9 @@ static CppVec2 _api_get_position_2d(void *owner) {
 }
 
 static void _api_set_position_2d(void *owner, CppVec2 pos) {
+	if (!_validate_object_ptr(owner)) {
+		return;
+	}
 	Node2D *node = Object::cast_to<Node2D>((Object *)owner);
 	if (node) {
 		node->set_position(Vector2(pos.x, pos.y));
@@ -332,6 +417,9 @@ static void _api_set_position_2d(void *owner, CppVec2 pos) {
 }
 
 static CppVec3 _api_get_position_3d(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return { 0, 0, 0 };
+	}
 	Node3D *node = Object::cast_to<Node3D>((Object *)owner);
 	if (node) {
 		Vector3 p = node->get_position();
@@ -341,6 +429,9 @@ static CppVec3 _api_get_position_3d(void *owner) {
 }
 
 static void _api_set_position_3d(void *owner, CppVec3 pos) {
+	if (!_validate_object_ptr(owner)) {
+		return;
+	}
 	Node3D *node = Object::cast_to<Node3D>((Object *)owner);
 	if (node) {
 		node->set_position(Vector3(pos.x, pos.y, pos.z));
@@ -348,18 +439,24 @@ static void _api_set_position_3d(void *owner, CppVec3 pos) {
 }
 
 static double _api_get_rotation(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return 0.0;
+	}
 	Node2D *n2d = Object::cast_to<Node2D>((Object *)owner);
 	if (n2d) {
 		return n2d->get_rotation();
 	}
 	Node3D *n3d = Object::cast_to<Node3D>((Object *)owner);
 	if (n3d) {
-		return n3d->get_rotation().y; // Return Y rotation for 3D.
+		return n3d->get_rotation().y;
 	}
 	return 0.0;
 }
 
 static void _api_set_rotation(void *owner, double radians) {
+	if (!_validate_object_ptr(owner)) {
+		return;
+	}
 	Node2D *n2d = Object::cast_to<Node2D>((Object *)owner);
 	if (n2d) {
 		n2d->set_rotation(radians);
@@ -374,6 +471,9 @@ static void _api_set_rotation(void *owner, double radians) {
 }
 
 static CppVec2 _api_get_scale_2d(void *owner) {
+	if (!_validate_object_ptr(owner)) {
+		return { 1, 1 };
+	}
 	Node2D *node = Object::cast_to<Node2D>((Object *)owner);
 	if (node) {
 		Vector2 s = node->get_scale();
@@ -383,6 +483,9 @@ static CppVec2 _api_get_scale_2d(void *owner) {
 }
 
 static void _api_set_scale_2d(void *owner, CppVec2 scale) {
+	if (!_validate_object_ptr(owner)) {
+		return;
+	}
 	Node2D *node = Object::cast_to<Node2D>((Object *)owner);
 	if (node) {
 		node->set_scale(Vector2(scale.x, scale.y));
@@ -391,37 +494,55 @@ static void _api_set_scale_2d(void *owner, CppVec2 scale) {
 
 static int _api_emit_signal(void *owner, const char *signal_name,
 		const CppVariant *args, int arg_count) {
-	Object *obj = (Object *)owner;
-	if (!obj || !signal_name) {
+	if (!_validate_object_ptr(owner) || !signal_name) {
 		return -1;
 	}
 
-	Vector<Variant> vargs;
-	vargs.resize(arg_count);
-	const Variant **argptrs = nullptr;
-
-	if (arg_count > 0) {
-		argptrs = (const Variant **)alloca(sizeof(const Variant *) * arg_count);
-		for (int i = 0; i < arg_count; i++) {
-			vargs.write[i] = CppScriptInstance::cpp_to_variant(args[i]);
-			argptrs[i] = &vargs[i];
-		}
+	// Clamp arg_count to prevent stack overflow.
+	if (arg_count < 0) {
+		arg_count = 0;
+	}
+	if (arg_count > CPPSCRIPT_MAX_CALL_ARGS) {
+		ERR_PRINT("CppScript: emit_signal arg_count exceeds maximum (" + itos(CPPSCRIPT_MAX_CALL_ARGS) + ")");
+		return -1;
 	}
 
-	Error err = obj->emit_signalp(StringName(String::utf8(signal_name)), argptrs, arg_count);
+	Object *obj = (Object *)owner;
+
+	Vector<Variant> vargs;
+	vargs.resize(arg_count);
+
+	const Variant **argptrs = nullptr;
+	Vector<const Variant *> argptrs_storage;
+	if (arg_count > 0) {
+		argptrs_storage.resize(arg_count);
+		for (int i = 0; i < arg_count; i++) {
+			vargs.write[i] = CppScriptInstance::cpp_to_variant(args[i]);
+			argptrs_storage.write[i] = &vargs[i];
+		}
+		argptrs = argptrs_storage.ptrw();
+	}
+
+	Error err = obj->emit_signalp(StringName(String::utf8(signal_name)),
+			argptrs, arg_count);
 	return (err == OK) ? 0 : -1;
 }
 
 static void *_api_load_resource(const char *path) {
+	if (!path) {
+		return nullptr;
+	}
 	Ref<Resource> res = ResourceLoader::load(String::utf8(path));
 	if (res.is_valid()) {
-		// Return a raw pointer. The resource is kept alive by the resource cache.
 		return (void *)res.ptr();
 	}
 	return nullptr;
 }
 
 static void *_api_instance_scene(void *packed_scene_handle) {
+	if (!_validate_object_ptr(packed_scene_handle)) {
+		return nullptr;
+	}
 	PackedScene *ps = Object::cast_to<PackedScene>((Object *)packed_scene_handle);
 	if (ps) {
 		Node *inst = ps->instantiate();
@@ -431,6 +552,9 @@ static void *_api_instance_scene(void *packed_scene_handle) {
 }
 
 static void _api_add_child(void *parent, void *child) {
+	if (!_validate_object_ptr(parent) || !_validate_object_ptr(child)) {
+		return;
+	}
 	Node *p = Object::cast_to<Node>((Object *)parent);
 	Node *c = Object::cast_to<Node>((Object *)child);
 	if (p && c) {
@@ -439,6 +563,9 @@ static void _api_add_child(void *parent, void *child) {
 }
 
 static void _api_remove_child(void *parent, void *child) {
+	if (!_validate_object_ptr(parent) || !_validate_object_ptr(child)) {
+		return;
+	}
 	Node *p = Object::cast_to<Node>((Object *)parent);
 	Node *c = Object::cast_to<Node>((Object *)child);
 	if (p && c) {
@@ -525,6 +652,16 @@ void CppScriptInstance::_init_engine_api() {
 // CppScriptInstance implementation
 // ---------------------------------------------------------------------------
 
+void CppScriptInstance::_mark_crashed(const char *context, int signal_num) {
+	crashed = true;
+	native_instance = nullptr; // Unsafe to touch; discard.
+	String script_name = script.is_valid() ? script->get_path() : "<unknown>";
+	ERR_PRINT(String("CppScript MSE: Script '") + script_name +
+			"' crashed in " + String(context ? context : "unknown") +
+			" with " + CppScriptCrashGuard::signal_name(signal_num) +
+			". Instance disabled - fix the script and reload.");
+}
+
 CppScriptInstance::CppScriptInstance(Object *p_owner, Ref<CppScript> p_script) :
 		owner(p_owner), script(p_script) {
 	_init_engine_api();
@@ -551,15 +688,47 @@ void CppScriptInstance::create_native_instance() {
 
 	const CppScriptCallbacks &cb = script->library.callbacks;
 	if (cb.create_func) {
-		native_instance = cb.create_func(&engine_api, (void *)owner);
+		CppScriptGuardScope guard("create");
+		if (guard.enter()) {
+			native_instance = cb.create_func(&engine_api, (void *)owner);
+		} else {
+			_mark_crashed("create", CppScriptCrashGuard::caught_signal);
+		}
 	}
 }
 
 void CppScriptInstance::destroy_native_instance() {
-	if (native_instance && script.is_valid() && script->library.callbacks.destroy_func) {
-		script->library.callbacks.destroy_func(native_instance);
+	if (!native_instance || !script.is_valid() || !script->library.callbacks.destroy_func) {
 		native_instance = nullptr;
+		return;
 	}
+
+	if (crashed) {
+		// Instance is in unknown state after a crash - do not call destroy.
+		native_instance = nullptr;
+		return;
+	}
+
+	CppScriptGuardScope guard("destroy");
+	if (guard.enter()) {
+		script->library.callbacks.destroy_func(native_instance);
+	}
+	// Even if destroy crashed, we null the pointer.
+	native_instance = nullptr;
+}
+
+void CppScriptInstance::recreate_native_instance() {
+	// Hot-reload: destroy old instance and create with new library code.
+	destroy_native_instance();
+	crashed = false; // Reset crash state on reload.
+
+	// Reinitialize property values from updated metadata.
+	property_values.clear();
+	for (const CppPropertyDef &prop : script->properties) {
+		property_values[StringName(String(prop.name))] = cpp_to_variant(prop.default_value);
+	}
+
+	create_native_instance();
 }
 
 bool CppScriptInstance::set(const StringName &p_name, const Variant &p_value) {
@@ -567,21 +736,31 @@ bool CppScriptInstance::set(const StringName &p_name, const Variant &p_value) {
 	if (property_values.has(p_name)) {
 		property_values[p_name] = p_value;
 
-		// Also forward to native instance if it has a setter.
-		if (native_instance && script->library.callbacks.set_func) {
+		// Forward to native instance if it has a setter and isn't crashed.
+		if (native_instance && !crashed && script->library.callbacks.set_func) {
 			CppVariant cv;
 			variant_to_cpp(p_value, cv);
-			script->library.callbacks.set_func(native_instance, String(p_name).utf8().get_data(), &cv);
+			CppScriptGuardScope guard("set");
+			if (guard.enter()) {
+				script->library.callbacks.set_func(native_instance, String(p_name).utf8().get_data(), &cv);
+			} else {
+				_mark_crashed("set", CppScriptCrashGuard::caught_signal);
+			}
 		}
 		return true;
 	}
 
 	// Try the native instance's custom setter.
-	if (native_instance && script->library.callbacks.set_func) {
+	if (native_instance && !crashed && script->library.callbacks.set_func) {
 		CppVariant cv;
 		variant_to_cpp(p_value, cv);
-		if (script->library.callbacks.set_func(native_instance, String(p_name).utf8().get_data(), &cv)) {
-			return true;
+		CppScriptGuardScope guard("set");
+		if (guard.enter()) {
+			if (script->library.callbacks.set_func(native_instance, String(p_name).utf8().get_data(), &cv)) {
+				return true;
+			}
+		} else {
+			_mark_crashed("set", CppScriptCrashGuard::caught_signal);
 		}
 	}
 
@@ -596,11 +775,16 @@ bool CppScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
 	}
 
 	// Try native instance getter.
-	if (native_instance && script->library.callbacks.get_func) {
+	if (native_instance && !crashed && script->library.callbacks.get_func) {
 		CppVariant cv;
-		if (script->library.callbacks.get_func(native_instance, String(p_name).utf8().get_data(), &cv)) {
-			r_ret = cpp_to_variant(cv);
-			return true;
+		CppScriptGuardScope guard("get");
+		if (guard.enter()) {
+			if (script->library.callbacks.get_func(native_instance, String(p_name).utf8().get_data(), &cv)) {
+				r_ret = cpp_to_variant(cv);
+				return true;
+			}
+		} else {
+			const_cast<CppScriptInstance *>(this)->_mark_crashed("get", CppScriptCrashGuard::caught_signal);
 		}
 	}
 
@@ -644,11 +828,9 @@ Variant::Type CppScriptInstance::get_property_type(const StringName &p_name, boo
 }
 
 void CppScriptInstance::validate_property(PropertyInfo &p_property) const {
-	// No additional validation.
 }
 
 bool CppScriptInstance::property_can_revert(const StringName &p_name) const {
-	// Check if we have a default value.
 	for (const CppPropertyDef &prop : script->properties) {
 		if (String(prop.name) == String(p_name)) {
 			return true;
@@ -692,12 +874,22 @@ int CppScriptInstance::get_method_argument_count(const StringName &p_method, boo
 
 Variant CppScriptInstance::callp(const StringName &p_method, const Variant **p_args,
 		int p_argcount, Callable::CallError &r_error) {
-	if (!native_instance || !script->library.callbacks.call_func) {
+	if (!native_instance || crashed || !script->library.callbacks.call_func) {
 		r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
 		return Variant();
 	}
 
-	// Convert args to CppVariant.
+	// Bounds-check argcount.
+	if (p_argcount < 0) {
+		p_argcount = 0;
+	}
+	if (p_argcount > CPPSCRIPT_MAX_CALL_ARGS) {
+		ERR_PRINT("CppScript: callp arg count exceeds maximum.");
+		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
+		return Variant();
+	}
+
+	// Convert args to CppVariant using heap allocation (not alloca).
 	Vector<CppVariant> cpp_args;
 	cpp_args.resize(p_argcount);
 	for (int i = 0; i < p_argcount; i++) {
@@ -707,26 +899,38 @@ Variant CppScriptInstance::callp(const StringName &p_method, const Variant **p_a
 	CppVariant ret;
 	std::memset(&ret, 0, sizeof(ret));
 
-	int result = script->library.callbacks.call_func(native_instance,
-			String(p_method).utf8().get_data(),
-			p_argcount > 0 ? cpp_args.ptr() : nullptr,
-			p_argcount, &ret);
+	CppScriptGuardScope guard("call");
+	if (guard.enter()) {
+		int result = script->library.callbacks.call_func(native_instance,
+				String(p_method).utf8().get_data(),
+				p_argcount > 0 ? cpp_args.ptr() : nullptr,
+				p_argcount, &ret);
 
-	if (result == 0) {
-		r_error.error = Callable::CallError::CALL_OK;
-		return cpp_to_variant(ret);
+		if (result == 0) {
+			r_error.error = Callable::CallError::CALL_OK;
+			return cpp_to_variant(ret);
+		} else {
+			r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+			return Variant();
+		}
 	} else {
+		_mark_crashed("call", CppScriptCrashGuard::caught_signal);
 		r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
 		return Variant();
 	}
 }
 
 void CppScriptInstance::notification(int p_notification, bool p_reversed) {
-	if (!native_instance || !script->library.callbacks.notification_func) {
+	if (!native_instance || crashed || !script->library.callbacks.notification_func) {
 		return;
 	}
 
-	script->library.callbacks.notification_func(native_instance, p_notification);
+	CppScriptGuardScope guard("notification");
+	if (guard.enter()) {
+		script->library.callbacks.notification_func(native_instance, p_notification);
+	} else {
+		_mark_crashed("notification", CppScriptCrashGuard::caught_signal);
+	}
 }
 
 Ref<Script> CppScriptInstance::get_script() const {

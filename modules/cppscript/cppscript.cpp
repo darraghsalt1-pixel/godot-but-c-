@@ -34,6 +34,7 @@
 #include "cppscript_language.h"
 
 #include "core/io/file_access.h"
+#include "core/os/os.h"
 
 void CppScript::_bind_methods() {
 }
@@ -318,11 +319,51 @@ const Variant CppScript::get_rpc_config() const {
 	return Dictionary();
 }
 
+void CppScript::hot_reload() {
+	// Re-read source from disk.
+	if (!script_path.is_empty()) {
+		Ref<FileAccess> fa = FileAccess::open(script_path, FileAccess::READ);
+		if (fa.is_valid()) {
+			source_code = fa->get_as_text();
+		}
+	}
+
+	// Recompile.
+	valid = false;
+	if (!_compile()) {
+		ERR_PRINT("CppScript: Hot-reload failed for " + script_path);
+		return;
+	}
+
+	// Recreate all active instances with the new library.
+	MutexLock lock(instances_mutex);
+	for (Object *obj : instances) {
+		ScriptInstance *si = obj->get_script_instance();
+		CppScriptInstance *cpp_inst = dynamic_cast<CppScriptInstance *>(si);
+		if (cpp_inst) {
+			cpp_inst->recreate_native_instance();
+		}
+	}
+
+	print_verbose("CppScript: Hot-reloaded " + script_path + " (" + itos(instances.size()) + " instances updated)");
+}
+
 CppScript::CppScript() {
 	library = {};
+	// Register with language for hot-reload tracking.
+	CppScriptLanguage *lang = CppScriptLanguage::get_singleton();
+	if (lang) {
+		lang->register_script(this);
+	}
 }
 
 CppScript::~CppScript() {
+	// Unregister from language tracker.
+	CppScriptLanguage *lang = CppScriptLanguage::get_singleton();
+	if (lang) {
+		lang->unregister_script(this);
+	}
+
 	CppScriptCompiler *compiler = CppScriptCompiler::get_singleton();
 	if (compiler && !script_path.is_empty()) {
 		compiler->unload_library(script_path);

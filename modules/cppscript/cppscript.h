@@ -116,6 +116,9 @@ public:
 	const CppScriptCompiler::LoadedLibrary &get_library() const { return library; }
 	bool is_compiled() const { return valid && library.handle != nullptr; }
 
+	// Hot-reload: recompile the script and recreate all active instances.
+	void hot_reload();
+
 	CppScript();
 	~CppScript();
 };

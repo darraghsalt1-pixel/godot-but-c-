@@ -32,6 +32,7 @@
 
 #include "cppscript_defs.h"
 
+#include "core/os/mutex.h"
 #include "core/string/ustring.h"
 #include "core/templates/hash_map.h"
 
@@ -43,6 +44,7 @@ public:
 		bool success = false;
 		String so_path;
 		String error_output;
+		bool was_cached = false; // True if the .so was already up-to-date.
 	};
 
 	struct LoadedLibrary {
@@ -50,6 +52,7 @@ public:
 		String so_path;
 		CppScriptCallbacks callbacks;
 		CppScriptInfo info;
+		uint32_t version = 0; // Incremented on each reload.
 	};
 
 private:
@@ -59,16 +62,32 @@ private:
 	bool initialized = false;
 
 	HashMap<String, LoadedLibrary> loaded_libraries; // keyed by script path
+	HashMap<String, uint32_t> source_hashes; // keyed by script path -> CRC32 of source
+	HashMap<String, uint32_t> library_versions; // keyed by script path -> monotonic version counter
+	mutable Mutex libraries_mutex;
 
 	void _find_compiler();
 	void _setup_cache_dirs();
 	void _write_api_headers();
+
+	// Compute CRC32 hash of source code for cache validation.
+	static uint32_t _hash_source(const String &p_source);
+
+	// Read stored hash from the cache directory.
+	uint32_t _read_cached_hash(const String &p_clean_name) const;
+
+	// Write hash to the cache directory.
+	void _write_cached_hash(const String &p_clean_name, uint32_t p_hash) const;
+
+	// Generate a sanitized filename base from a script path.
+	static String _clean_script_name(const String &p_source_path);
 
 public:
 	void initialize();
 	void finalize();
 
 	// Compile a .cpp source file to a .so shared library.
+	// Uses source hash caching: skips recompilation if hash matches.
 	CompileResult compile(const String &p_source_path, const String &p_source_code);
 
 	// Load a compiled .so and resolve its exported symbols.
@@ -88,6 +107,9 @@ public:
 
 	// Get compiler path.
 	String get_compiler() const { return compiler_path; }
+
+	// Get the current version for a script (for versioned .so naming).
+	uint32_t get_library_version(const String &p_script_path) const;
 
 	static CppScriptCompiler *get_singleton();
 
