@@ -34,6 +34,7 @@
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/os/os.h"
+#include "core/version.h"
 
 #include <cstring>
 
@@ -124,15 +125,42 @@ void CppScriptCompiler::_setup_cache_dirs() {
 	}
 }
 
-static void _write_fallback_header(Ref<FileAccess> p_fa, const char *p_name) {
-	p_fa->store_string("#pragma once\n");
-	if (String(p_name) == "cppscript_api.h") {
-		p_fa->store_string("#include \"cppscript_defs.h\"\n");
-	} else {
-		p_fa->store_string("#include <stddef.h>\n");
-		p_fa->store_string("#include <stdint.h>\n");
+// Try multiple candidate paths to find a source header file.
+static String _find_module_header(const String &p_header_name) {
+	// Build a list of candidate directories where the module headers might live.
+	Vector<String> candidates;
+
+	// 1. Relative to the engine executable (installed build).
+	String exe_dir = OS::get_singleton()->get_executable_path().get_base_dir();
+	candidates.push_back(exe_dir.path_join("modules/cppscript"));
+	candidates.push_back(exe_dir.path_join("../modules/cppscript"));
+
+	// 2. Common source-build layout: executable is in bin/, source is at root.
+	candidates.push_back(exe_dir.path_join("../modules/cppscript"));
+
+	// 3. Project-local override (user copies headers into project).
+	String project_dir = ProjectSettings::get_singleton()->get_resource_path();
+	candidates.push_back(project_dir.path_join("modules/cppscript"));
+	candidates.push_back(project_dir.path_join("addons/cppscript"));
+
+	// 4. The res:// path (works when running from the source tree).
+	candidates.push_back("res://modules/cppscript");
+
+	for (const String &dir : candidates) {
+		String path = dir.path_join(p_header_name);
+		if (FileAccess::exists(path)) {
+			return path;
+		}
+		// Also try globalized path for res:// entries.
+		if (path.begins_with("res://")) {
+			String glob_path = ProjectSettings::get_singleton()->globalize_path(path);
+			if (FileAccess::exists(glob_path)) {
+				return glob_path;
+			}
+		}
 	}
-	p_fa->store_string("// Fallback header. Copy the full version from modules/cppscript/ in the engine source.\n");
+
+	return String();
 }
 
 void CppScriptCompiler::_write_api_headers() {
@@ -141,19 +169,27 @@ void CppScriptCompiler::_write_api_headers() {
 
 	for (int i = 0; headers[i]; i++) {
 		String dest_path = include_dir.path_join(String(headers[i]));
-		String src_res = String("res://modules/cppscript/") + headers[i];
+		String src_path = _find_module_header(String(headers[i]));
 
-		Ref<FileAccess> fa = FileAccess::open(dest_path, FileAccess::WRITE);
-		if (fa.is_null()) {
+		if (src_path.is_empty()) {
+			WARN_PRINT(String("CppScript: Could not find ") + headers[i] +
+					" in any known location. Script compilation will likely fail.");
 			continue;
 		}
 
-		Ref<FileAccess> src = FileAccess::open(src_res, FileAccess::READ);
-		if (src.is_valid()) {
-			fa->store_string(src->get_as_text());
-		} else {
-			_write_fallback_header(fa, headers[i]);
+		Ref<FileAccess> src = FileAccess::open(src_path, FileAccess::READ);
+		if (src.is_null()) {
+			WARN_PRINT(String("CppScript: Could not open ") + src_path);
+			continue;
 		}
+
+		Ref<FileAccess> fa = FileAccess::open(dest_path, FileAccess::WRITE);
+		if (fa.is_null()) {
+			WARN_PRINT(String("CppScript: Could not write to ") + dest_path);
+			continue;
+		}
+
+		fa->store_string(src->get_as_text());
 	}
 }
 
@@ -273,7 +309,18 @@ CppScriptCompiler::CompileResult CppScriptCompiler::compile(const String &p_sour
 
 	print_verbose("CppScript: Compiling " + p_source_path + " with " + compiler_path);
 
-	Error err = OS::get_singleton()->execute(compiler_path, args, &pipe, &exit_code);
+	// Use a shell wrapper to capture both stdout and stderr from the compiler.
+	// OS::execute with pipe only captures stdout; g++/clang++ errors go to stderr.
+	List<String> shell_args;
+	String cmd = compiler_path;
+	for (const String &a : args) {
+		cmd += " " + a;
+	}
+	cmd += " 2>&1"; // Redirect stderr to stdout so we capture compiler errors.
+	shell_args.push_back("-c");
+	shell_args.push_back(cmd);
+
+	Error err = OS::get_singleton()->execute("sh", shell_args, &pipe, &exit_code);
 
 	if (err != OK) {
 		result.error_output = "Failed to execute compiler: " + compiler_path;
